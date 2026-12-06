@@ -1,0 +1,35 @@
+---
+import { giscusConfig, siteConfig } from "../config";
+
+interface Props {
+	postId: string;
+}
+const { postId } = Astro.props;
+
+const config = giscusConfig;
+const giscusLang = config.lang || siteConfig.lang.replace("_", "-");
+---
+
+{config.enable && (
+	<div class="card-base p-6 mt-4">
+		<div class="giscus"></div>
+		<script
+			is:inline
+			src="https://giscus.app/client.js"
+			data-repo={config.repo}
+			data-repo-id={config.repoId}
+			data-category={config.category}
+			data-category-id={config.categoryId}
+			data-mapping={config.mapping}
+			data-strict="0"
+			data-reactions-enabled="1"
+			data-emit-metadata="0"
+			data-input-position="top"
+			data-theme={config.theme}
+			data-lang={giscusLang}
+			data-loading="lazy"
+			crossorigin="anonymous"
+			async
+		/>
+	</div>
+)}
