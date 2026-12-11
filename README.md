@@ -46,7 +46,7 @@ lang: zh_CN
 仓库自带一个发布脚本 `scripts/blog`，并已软链到 `~/.local/bin/blog`，任意目录可用：
 
 ```bash
-blog new "文章标题"          # 新建文章并打开编辑器（中文标题自动转拼音文件名）
+blog new "文章标题"          # 新建文章并用 nvim 打开（中文标题自动转拼音文件名）
 blog push                    # 提交 + 推送 + 等待线上部署完成
 blog push -c                 # 推送前先本地构建检查一遍
 blog list                    # 列出所有文章

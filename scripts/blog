@@ -35,6 +35,26 @@ die() {
 
 need_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+# 选择编辑器：BLOG_EDITOR > VISUAL > nvim > EDITOR > vim > nano
+pick_editor() {
+	if [ -n "${BLOG_EDITOR:-}" ]; then
+		printf '%s' "$BLOG_EDITOR"
+		return
+	fi
+	if [ -n "${VISUAL:-}" ]; then
+		printf '%s' "$VISUAL"
+		return
+	fi
+	local c
+	for c in nvim vim nano; do
+		if need_cmd "$c"; then
+			printf '%s' "$c"
+			return
+		fi
+	done
+	printf '%s' "${EDITOR:-vi}"
+}
+
 in_git_repo() { git rev-parse --is-inside-work-tree >/dev/null 2>&1; }
 
 # 从 remote URL 解析 owner/repo，兼容 ssh://、git@host:、https://
@@ -176,7 +196,8 @@ EOF
 	ok "已创建 $file"
 	printf '  %s下一步%s: 写完正文后运行 %sblog push%s 发布\n' "$DIM" "$NC" "$B" "$NC"
 
-	local editor="${VISUAL:-${EDITOR:-nano}}"
+	local editor
+	editor="$(pick_editor)"
 	if [ "$edit" -eq 1 ] && [ -t 0 ]; then
 		info "用 ${editor} 打开（保存退出后即可发布）"
 		"$editor" "$file"
@@ -212,6 +233,17 @@ cmd_edit() {
 	local chosen=""
 	if [ -n "$query" ]; then
 		chosen="$(printf '%s\n' "${files[@]}" | grep -i -- "$query" | head -n 1)" || true
+		if [ -z "$chosen" ]; then
+			# 允许按文章标题查找，而不只是文件名
+			local f title
+			while IFS= read -r f; do
+				title="$(post_title "$f")"
+				if grep -qi -- "$query" <<<"$title"; then
+					chosen="$f"
+					break
+				fi
+			done < <(post_files)
+		fi
 		[ -n "$chosen" ] || die "没找到匹配 '$query' 的文章"
 	elif need_cmd fzf && [ -t 0 ]; then
 		chosen="$(printf '%s\n' "${files[@]}" | fzf --height=60% --reverse --prompt='选择文章> ' --preview "sed -n '1,12p' {}")"
@@ -219,7 +251,7 @@ cmd_edit() {
 		die "非交互环境请指定关键字: blog edit 关键字"
 	fi
 	[ -n "$chosen" ] || return 0
-	"${VISUAL:-${EDITOR:-nano}}" "$chosen"
+	"$(pick_editor)" "$chosen"
 }
 
 # ---------- 自动 commit message ----------
@@ -497,6 +529,8 @@ cmd_doctor() {
 		fi
 	done
 
+	printf '  %s✓%s 编辑器 %s\n' "$GREEN" "$NC" "$(pick_editor)"
+
 	if in_git_repo; then
 		printf '  %s✓%s 仓库   %s\n' "$GREEN" "$NC" "$(repo_slug || echo '?')"
 		printf '  %s✓%s 站点   %s\n' "$GREEN" "$NC" "$(site_url || echo '?')"
@@ -551,7 +585,8 @@ ${B}其他${NC}
   blog open        在浏览器打开线上站点
   blog help        显示本帮助
 
-${DIM}可用环境变量: BLOG_DIR / BLOG_REMOTE / BLOG_BRANCH / BLOG_DEPLOY_TIMEOUT${NC}
+${DIM}编辑器顺序: BLOG_EDITOR > VISUAL > nvim > vim > nano${NC}
+${DIM}环境变量: BLOG_DIR / BLOG_REMOTE / BLOG_BRANCH / BLOG_DEPLOY_TIMEOUT / BLOG_EDITOR${NC}
 EOF
 }
 
