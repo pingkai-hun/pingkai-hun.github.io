@@ -1,0 +1,582 @@
+#!/usr/bin/env bash
+# blog —— Crow 博客的发布助手
+# 用法: blog <命令> [参数]，运行 `blog help` 查看全部命令。
+#
+# 设计目标：把「写文章 → 本地预览 → 提交 → 推送 → 等部署完成」压缩成一条命令，
+# 同时自动生成像样的 commit message，并在推送后确认 GitHub Pages 真的发布成功。
+
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+BLOG_DIR="${BLOG_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}"
+REMOTE="${BLOG_REMOTE:-origin}"
+BRANCH="${BLOG_BRANCH:-main}"
+WORKFLOW="${BLOG_WORKFLOW:-deploy.yml}"
+DEPLOY_TIMEOUT="${BLOG_DEPLOY_TIMEOUT:-900}"   # 秒
+LANG_CODE="${BLOG_LANG:-zh_CN}"
+
+cd "$BLOG_DIR"
+
+# ---------- 颜色与输出 ----------
+if [ -t 1 ]; then
+	B=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GREEN=$'\033[32m'
+	YELLOW=$'\033[33m'; BLUE=$'\033[34m'; CYAN=$'\033[36m'; NC=$'\033[0m'
+else
+	B=""; DIM=""; RED=""; GREEN=""; YELLOW=""; BLUE=""; CYAN=""; NC=""
+fi
+
+info() { printf '%s\n' "${BLUE}→${NC} $*"; }
+ok() { printf '%s\n' "${GREEN}✓${NC} $*"; }
+warn() { printf '%s\n' "${YELLOW}!${NC} $*" >&2; }
+die() {
+	printf '%s\n' "${RED}✗${NC} $*" >&2
+	exit 1
+}
+
+need_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+in_git_repo() { git rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+
+# 从 remote URL 解析 owner/repo，兼容 ssh://、git@host:、https://
+repo_slug() {
+	local url slug
+	url="$(git remote get-url "$REMOTE" 2>/dev/null)" || return 1
+	url="${url%.git}"
+	case "$url" in
+	ssh://git@*) slug="${url#ssh://git@}" && slug="${slug#*/}" ;;
+	git@*:*) slug="${url#*:}" ;;
+	https://*) slug="${url#https://}" && slug="${slug#*/}" ;;
+	*) return 1 ;;
+	esac
+	printf '%s' "$slug"
+}
+
+site_url() {
+	local slug owner name
+	slug="$(repo_slug)" || return 1
+	owner="${slug%%/*}"
+	name="${slug##*/}"
+	if [ "$name" = "$owner.github.io" ]; then
+		printf 'https://%s.github.io/' "$owner"
+	else
+		printf 'https://%s.github.io/%s/' "$owner" "$name"
+	fi
+}
+
+ensure_repo() {
+	in_git_repo || die "当前目录不是 Git 仓库: $BLOG_DIR"
+	git remote get-url "$REMOTE" >/dev/null 2>&1 || die "找不到 remote: $REMOTE"
+}
+
+# 中文标题转拼音 slug；无 uconv 时退化为日期 slug
+slugify() {
+	local s="$1"
+	if need_cmd uconv; then
+		s="$(printf '%s' "$s" | uconv -x 'Any-Latin; Latin-ASCII' 2>/dev/null || printf '%s' "$s")"
+	fi
+	s="${s,,}"
+	s="$(printf '%s' "$s" | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+	printf '%s' "$s"
+}
+
+# 列出所有文章文件（含子目录 index.md）
+post_files() {
+	find src/content/posts -type f -name '*.md' 2>/dev/null | sort
+}
+
+post_title() {
+	sed -n 's/^title:[[:space:]]*//p' "$1" | head -n 1 | sed -E 's/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/'
+}
+
+post_date() {
+	sed -n 's/^published:[[:space:]]*//p' "$1" | head -n 1 | tr -d '"'
+}
+
+post_draft() {
+	sed -n 's/^draft:[[:space:]]*//p' "$1" | head -n 1
+}
+
+# ---------- new ----------
+cmd_new() {
+	local title="" tags="" category="" draft="false" edit=1
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--tags) tags="${2:-}"; shift 2 ;;
+		--category) category="${2:-}"; shift 2 ;;
+		--draft) draft="true"; shift ;;
+		--no-edit) edit=0; shift ;;
+		-h | --help)
+			cat <<'EOF'
+用法: blog new "文章标题" [--tags 标签1,标签2] [--category 分类] [--draft] [--no-edit]
+
+示例:
+  blog new "我的第二篇文章"
+  blog new "Arch 折腾笔记" --tags "Linux,折腾" --category 技术
+EOF
+			return 0
+			;;
+		-*)
+			die "未知参数: $1（用 blog new --help 查看用法）"
+			;;
+		*)
+			if [ -z "$title" ]; then
+				title="$1"
+			else
+				title="$title $1"
+			fi
+			shift
+			;;
+		esac
+	done
+
+	[ -n "$title" ] || die "请提供文章标题，例如: blog new \"我的文章\""
+
+	local slug file n=2
+	slug="$(slugify "$title")"
+	[ -n "$slug" ] || slug="post-$(date +%Y%m%d-%H%M)"
+	file="src/content/posts/${slug}.md"
+	while [ -e "$file" ]; do
+		file="src/content/posts/${slug}-${n}.md"
+		n=$((n + 1))
+	done
+	mkdir -p src/content/posts
+
+	local yaml_tags="[]"
+	if [ -n "$tags" ]; then
+		yaml_tags="[$(printf '%s' "$tags" | sed -E 's/[[:space:]]*,[[:space:]]*/, /g')]"
+	fi
+
+	# 标题里的双引号与反斜杠转义，避免破坏 YAML
+	local safe_title
+	safe_title="$(printf '%s' "$title" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+
+	cat >"$file" <<EOF
+---
+title: "${safe_title}"
+published: $(date +%Y-%m-%d)
+description: ''
+image: ''
+tags: ${yaml_tags}
+category: '${category}'
+draft: ${draft}
+lang: ${LANG_CODE}
+---
+
+在这里开始写正文（Markdown 格式）。
+
+## 小标题
+
+- 列表项
+
+\`\`\`bash
+echo "代码块"
+\`\`\`
+EOF
+
+	ok "已创建 $file"
+	printf '  %s下一步%s: 写完正文后运行 %sblog push%s 发布\n' "$DIM" "$NC" "$B" "$NC"
+
+	local editor="${VISUAL:-${EDITOR:-nano}}"
+	if [ "$edit" -eq 1 ] && [ -t 0 ]; then
+		info "用 ${editor} 打开（保存退出后即可发布）"
+		"$editor" "$file"
+	fi
+}
+
+# ---------- list ----------
+cmd_list() {
+	local f title date draft mark
+	while IFS= read -r f; do
+		[ -n "$f" ] || continue
+		title="$(post_title "$f")"
+		date="$(post_date "$f")"
+		draft="$(post_draft "$f")"
+		mark=""
+		[ "$draft" = "true" ] && mark=" ${DIM}[草稿]${NC}"
+		printf '%s\t%s\t%s%s\t%s\n' "${date:-0000-00-00}" "$f" "$title" "$mark" "$(basename "$f")"
+	done < <(post_files) | sort -r | while IFS=$'\t' read -r date _file title_display _name; do
+		printf '  %s  %s\n' "${CYAN}${date}${NC}" "$title_display"
+	done
+	local count
+	count="$(post_files | wc -l | tr -d ' ')"
+	printf '\n  %s共 %s 篇文章%s\n' "$DIM" "$count" "$NC"
+}
+
+# ---------- edit ----------
+cmd_edit() {
+	local query="${1:-}"
+	local -a files=()
+	mapfile -t files < <(post_files)
+	[ "${#files[@]}" -gt 0 ] || die "还没有文章，先运行 blog new \"标题\""
+
+	local chosen=""
+	if [ -n "$query" ]; then
+		chosen="$(printf '%s\n' "${files[@]}" | grep -i -- "$query" | head -n 1)" || true
+		[ -n "$chosen" ] || die "没找到匹配 '$query' 的文章"
+	elif need_cmd fzf && [ -t 0 ]; then
+		chosen="$(printf '%s\n' "${files[@]}" | fzf --height=60% --reverse --prompt='选择文章> ' --preview "sed -n '1,12p' {}")"
+	else
+		die "非交互环境请指定关键字: blog edit 关键字"
+	fi
+	[ -n "$chosen" ] || return 0
+	"${VISUAL:-${EDITOR:-nano}}" "$chosen"
+}
+
+# ---------- 自动 commit message ----------
+build_message() {
+	local -a files=() posts=() names=()
+	local f base subject
+	mapfile -t files < <(git diff --cached --name-only)
+	for f in "${files[@]}"; do
+		if [[ "$f" == src/content/posts/* ]]; then
+			posts+=("$f")
+		fi
+	done
+
+	if [ "${#posts[@]}" -gt 0 ]; then
+		for f in "${posts[@]}"; do
+			base="$(basename "$f")"
+			if [ "$base" = "index.md" ]; then
+				base="$(basename "$(dirname "$f")")"
+			else
+				base="${base%.md}"
+			fi
+			names+=("$base")
+		done
+		subject="post: ${names[0]}"
+		if [ "${#names[@]}" -gt 1 ]; then
+			subject="${subject} 等 ${#names[@]} 篇"
+		fi
+	elif [ "${#files[@]}" -eq 1 ]; then
+		case "${files[0]}" in
+		src/config.ts) subject="chore: 更新站点配置" ;;
+		src/assets/images/avatar.*) subject="chore: 更新头像" ;;
+		src/content/spec/about.md) subject="chore: 更新关于页" ;;
+		.github/workflows/*) subject="ci: 更新部署流程" ;;
+		*) subject="chore: 更新 ${files[0]##*/}" ;;
+		esac
+	else
+		subject="chore: 更新站点（${#files[@]} 个文件）"
+	fi
+
+	printf '%s\n' "$subject"
+	if [ "${#files[@]}" -gt 1 ]; then
+		printf '\n变更文件:\n'
+		for f in "${files[@]:0:15}"; do
+			printf -- '- %s\n' "$f"
+		done
+		if [ "${#files[@]}" -gt 15 ]; then
+			printf -- '- ...（共 %s 个）\n' "${#files[@]}"
+		fi
+	fi
+}
+
+# ---------- 等待部署 ----------
+wait_for_deploy() {
+	local sha="$1" slug id status conclusion run_url waited=0
+	if ! need_cmd gh; then
+		warn "未安装 gh，跳过部署状态检查。到仓库 Actions 页面查看即可"
+		return 0
+	fi
+	if ! gh auth status >/dev/null 2>&1; then
+		warn "gh 未登录，跳过部署状态检查。到仓库 Actions 页面查看即可"
+		return 0
+	fi
+	slug="$(repo_slug)" || {
+		warn "无法解析仓库地址，跳过部署状态检查"
+		return 0
+	}
+
+	info "等待 GitHub Actions 开始构建（Ctrl+C 可随时中断，不影响已推送的代码）"
+	id=""
+	while [ "$waited" -lt 120 ]; do
+		id="$(gh run list -R "$slug" -w "$WORKFLOW" -b "$BRANCH" -L 20 \
+			--json databaseId,headSha \
+			--jq ".[] | select(.headSha == \"$sha\") | .databaseId" 2>/dev/null | head -n 1)" || id=""
+		[ -n "$id" ] && break
+		sleep 4
+		waited=$((waited + 4))
+	done
+	[ -n "$id" ] || {
+		warn "没找到本次提交对应的构建任务，可能还在排队。请到 Actions 页面查看"
+		return 0
+	}
+
+	waited=0
+	while [ "$waited" -lt "$DEPLOY_TIMEOUT" ]; do
+		read -r status conclusion < <(gh run view "$id" -R "$slug" \
+			--json status,conclusion \
+			--jq '"\(.status) \(.conclusion // "")"' 2>/dev/null) || true
+		[ "$status" = "completed" ] && break
+		sleep 5
+		waited=$((waited + 5))
+	done
+
+	run_url="$(gh run view "$id" -R "$slug" --json url --jq .url 2>/dev/null || true)"
+
+	if [ "$status" != "completed" ]; then
+		warn "构建超时（>${DEPLOY_TIMEOUT}s），请稍后查看: $run_url"
+		return 0
+	fi
+	if [ "$conclusion" = "success" ]; then
+		ok "部署成功${run_url:+  ($run_url)}"
+		printf '  %s访问%s: %s%s%s\n' "$DIM" "$NC" "$B" "$(site_url)" "$NC"
+		return 0
+	fi
+
+	printf '%s\n' "${RED}✗ 部署失败${NC}: ${run_url}" >&2
+	printf '  查看日志: %sgh run view %s --log-failed%s\n' "$DIM" "$id" "$NC" >&2
+	return 1
+}
+
+# ---------- push ----------
+cmd_push() {
+	local msg="" wait=1 check=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-n | --no-wait) wait=0; shift ;;
+		-c | --check) check=1; shift ;;
+		-m) msg="${2:-}"; shift 2 ;;
+		-h | --help)
+			cat <<'EOF'
+用法: blog push [提交信息] [--check] [--no-wait]
+
+  无参数            自动生成提交信息并推送，然后等待线上部署完成
+  --check, -c       推送前先在本地跑一次完整构建（能提前发现错误）
+  --no-wait, -n     推送后不等待部署结果
+  -m "信息"         自定义提交信息
+
+示例:
+  blog push
+  blog push "post: 新增 Arch 折腾笔记"
+EOF
+			return 0
+			;;
+		-*)
+			die "未知参数: $1（用 blog push --help 查看用法）"
+			;;
+		*)
+			if [ -z "$msg" ]; then msg="$1"; else msg="$msg $1"; fi
+			shift
+			;;
+		esac
+	done
+
+	ensure_repo
+	git add -A
+	if git diff --cached --quiet; then
+		local ahead
+		ahead="$(git rev-list --count "$REMOTE/$BRANCH..HEAD" 2>/dev/null || echo 0)"
+		if [ "$ahead" -gt 0 ]; then
+			info "没有新的改动，但有 ${ahead} 个提交还没推送"
+		else
+			info "没有需要提交的改动"
+			return 0
+		fi
+	else
+		if [ "$check" -eq 1 ]; then
+			info "本地构建检查中..."
+			npm run build >/tmp/blog-build.log 2>&1 || {
+				tail -n 40 /tmp/blog-build.log >&2
+				die "本地构建失败，已取消推送（完整日志: /tmp/blog-build.log）"
+			}
+			ok "本地构建通过"
+		fi
+
+		[ -n "$msg" ] || msg="$(build_message)"
+		git commit -q -m "$msg"
+		ok "已提交: $(printf '%s' "$msg" | head -n 1)"
+	fi
+
+	local sha
+	sha="$(git rev-parse HEAD)"
+
+	info "推送中..."
+	if ! LC_ALL=C git push "$REMOTE" "$BRANCH" 2>/tmp/blog-push.log; then
+		# 无法连接远端（网络/认证）时直接报错，避免误导性地执行 rebase
+		if ! LC_ALL=C git fetch "$REMOTE" >/dev/null 2>&1; then
+			cat /tmp/blog-push.log >&2
+			die "推送失败（网络或认证问题），可运行 blog doctor 检查"
+		fi
+		warn "远端有新提交，先同步再重试"
+		git pull --rebase --autostash "$REMOTE" "$BRANCH" || {
+			cat /tmp/blog-push.log >&2
+			die "同步失败（可能有冲突），请手动解决后运行 blog push"
+		}
+		LC_ALL=C git push "$REMOTE" "$BRANCH" 2>/tmp/blog-push.log || {
+			cat /tmp/blog-push.log >&2
+			die "推送失败"
+		}
+	fi
+	ok "已推送到 ${REMOTE}/${BRANCH}"
+
+	[ "$wait" -eq 1 ] && wait_for_deploy "$sha"
+	return 0
+}
+
+# ---------- deploy（不产生新提交，手动触发一次部署） ----------
+cmd_deploy() {
+	ensure_repo
+	need_cmd gh || die "手动触发部署需要 GitHub CLI (gh)"
+	local slug
+	slug="$(repo_slug)" || die "无法解析仓库地址"
+	info "触发部署工作流..."
+	gh workflow run "$WORKFLOW" -R "$slug" -b "$BRANCH" || die "触发失败"
+	sleep 5
+	local sha
+	sha="$(git rev-parse HEAD)"
+	wait_for_deploy "$sha"
+}
+
+# ---------- logs ----------
+cmd_logs() {
+	ensure_repo
+	need_cmd gh || die "查看构建日志需要 GitHub CLI (gh)"
+	local slug
+	slug="$(repo_slug)" || die "无法解析仓库地址"
+	gh run list -R "$slug" -w "$WORKFLOW" -b "$BRANCH" -L 5 \
+		--json displayTitle,status,conclusion,createdAt,url \
+		--jq '.[] | "\(.createdAt)  \(.status)/\(.conclusion // "-")  \(.displayTitle)\n  \(.url)"'
+}
+
+# ---------- dev / build / preview / open ----------
+cmd_dev() {
+	info "启动本地预览 http://localhost:4321 （Ctrl+C 退出）"
+	exec npm run dev
+}
+cmd_build() {
+	npm run build
+}
+cmd_preview() {
+	npm run build && exec npm run preview
+}
+cmd_open() {
+	local url
+	url="$(site_url)" || die "无法解析站点地址"
+	xdg-open "$url" >/dev/null 2>&1 &
+}
+
+# ---------- status ----------
+cmd_status() {
+	ensure_repo
+	printf '%s\n' "${B}仓库${NC}: $(repo_slug || echo '?')  ${DIM}($BLOG_DIR)${NC}"
+	printf '%s\n' "${B}站点${NC}: $(site_url || echo '?')"
+	printf '%s\n' "${B}分支${NC}: $(git rev-parse --abbrev-ref HEAD)  ${DIM}远端 $(git rev-parse --short "$REMOTE/$BRANCH" 2>/dev/null || echo '?') / 本地 $(git rev-parse --short HEAD)${NC}"
+
+	local changes
+	changes="$(git status --porcelain)"
+	if [ -n "$changes" ]; then
+		printf '\n%s\n' "${YELLOW}未提交的改动:${NC}"
+		printf '%s\n' "$changes" | sed 's/^/  /'
+	else
+		printf '\n%s\n' "${GREEN}工作区干净，没有未提交的改动${NC}"
+	fi
+
+	printf '\n%s\n' "${B}最近提交${NC}"
+	git log --oneline -5 | sed 's/^/  /'
+
+	if need_cmd gh && gh auth status >/dev/null 2>&1; then
+		local slug
+		slug="$(repo_slug)" || return 0
+		printf '\n%s\n' "${B}最近部署${NC}"
+		gh run list -R "$slug" -w "$WORKFLOW" -b "$BRANCH" -L 3 \
+			--json status,conclusion,createdAt,displayTitle,url \
+			--jq '.[] | "  \(.createdAt[0:16] | gsub("T"; " "))  \(if .status == "completed" then (if .conclusion == "success" then "✅ 成功" else "❌ " + (.conclusion // "失败") end) else "⏳ 进行中" end)  \(.displayTitle)\n    \(.url)"' 2>/dev/null || true
+	fi
+}
+
+# ---------- doctor ----------
+cmd_doctor() {
+	printf '%s\n' "${B}环境检查${NC}"
+	local c
+	for c in git node npm gh uconv fzf; do
+		if need_cmd "$c"; then
+			printf '  %s✓%s %-6s %s\n' "$GREEN" "$NC" "$c" "$("$c" --version 2>/dev/null | head -n 1)"
+		else
+			printf '  %s·%s %-6s %s\n' "$YELLOW" "$NC" "$c" "${DIM}未安装（可选）${NC}"
+		fi
+	done
+
+	if in_git_repo; then
+		printf '  %s✓%s 仓库   %s\n' "$GREEN" "$NC" "$(repo_slug || echo '?')"
+		printf '  %s✓%s 站点   %s\n' "$GREEN" "$NC" "$(site_url || echo '?')"
+	else
+		printf '  %s✗%s 当前目录不是 Git 仓库\n' "$RED" "$NC"
+	fi
+
+	if need_cmd gh && gh auth status >/dev/null 2>&1; then
+		printf '  %s✓%s gh     已登录 (%s)\n' "$GREEN" "$NC" "$(gh api user --jq .login 2>/dev/null || echo '?')"
+	else
+		printf '  %s!%s gh     未登录，无法自动等待部署结果\n' "$YELLOW" "$NC"
+	fi
+
+	local ssh_out
+	ssh_out="$(ssh -o BatchMode=yes -o ConnectTimeout=8 -p 443 -T git@ssh.github.com 2>&1 || true)"
+	case "$ssh_out" in
+	*"successfully authenticated"*)
+		printf '  %s✓%s SSH     GitHub 连接正常 (443)\n' "$GREEN" "$NC"
+		;;
+	*)
+		printf '  %s!%s SSH     GitHub 连接失败（推送可能受影响）\n' "$YELLOW" "$NC"
+		;;
+	esac
+}
+
+# ---------- help ----------
+cmd_help() {
+	cat <<EOF
+${B}blog${NC} —— Crow 博客发布助手
+
+${B}写文章${NC}
+  blog new "标题" [--tags 标签1,标签2] [--category 分类] [--draft] [--no-edit]
+                   新建文章并打开编辑器（中文标题自动转拼音文件名）
+  blog list        列出全部文章
+  blog edit [关键字]  编辑文章（不带参数时用 fzf 选择）
+
+${B}发布${NC}
+  blog push        提交 + 推送 + 等待线上部署完成（最常用）
+  blog push -c     同上，但推送前先在本地构建一次
+  blog push -n     只推送，不等待部署
+  blog deploy      不改代码，手动触发一次重新部署
+  blog logs        查看最近几次部署记录
+
+${B}本地${NC}
+  blog dev         启动开发服务器 http://localhost:4321
+  blog preview     本地构建并预览最终效果
+  blog build       只构建到 dist/
+
+${B}其他${NC}
+  blog status      仓库状态 + 最近提交 + 最近部署
+  blog doctor      检查 git/node/gh/SSH 等环境
+  blog open        在浏览器打开线上站点
+  blog help        显示本帮助
+
+${DIM}可用环境变量: BLOG_DIR / BLOG_REMOTE / BLOG_BRANCH / BLOG_DEPLOY_TIMEOUT${NC}
+EOF
+}
+
+# ---------- 主入口 ----------
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+new) cmd_new "$@" ;;
+list | ls) cmd_list "$@" ;;
+edit) cmd_edit "$@" ;;
+push | publish) cmd_push "$@" ;;
+deploy) cmd_deploy "$@" ;;
+logs) cmd_logs "$@" ;;
+dev) cmd_dev "$@" ;;
+build) cmd_build "$@" ;;
+preview) cmd_preview "$@" ;;
+open) cmd_open "$@" ;;
+status) cmd_status "$@" ;;
+doctor) cmd_doctor "$@" ;;
+help | -h | --help) cmd_help ;;
+*)
+	warn "未知命令: $cmd"
+	printf '\n'
+	cmd_help
+	exit 1
+	;;
+esac
