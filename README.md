@@ -51,6 +51,7 @@ blog push                    # 提交 + 推送 + 等待线上部署完成
 blog push -c                 # 推送前先本地构建检查一遍
 blog list                    # 列出所有文章
 blog edit                    # fzf 选择文章并编辑
+blog rm [关键字]             # 删除文章并推送（-f 跳过确认）
 blog status                  # 仓库状态 + 最近提交 + 最近部署
 blog doctor                  # 检查 git/node/gh/SSH 环境
 ```

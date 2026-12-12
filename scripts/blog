@@ -223,6 +223,33 @@ cmd_list() {
 	printf '\n  %s共 %s 篇文章%s\n' "$DIM" "$count" "$NC"
 }
 
+# ---------- 按关键字/交互选择文章 ----------
+resolve_post() {
+	local query="$1" f title match=""
+	local -a files=()
+	mapfile -t files < <(post_files)
+	[ "${#files[@]}" -gt 0 ] || return 1
+
+	if [ -n "$query" ]; then
+		match="$(printf '%s\n' "${files[@]}" | grep -i -- "$query" | head -n 1)" || true
+		if [ -z "$match" ]; then
+			while IFS= read -r f; do
+				title="$(post_title "$f")"
+				if grep -qi -- "$query" <<<"$title"; then
+					match="$f"
+					break
+				fi
+			done < <(post_files)
+		fi
+		[ -n "$match" ] || return 1
+		printf '%s' "$match"
+	elif need_cmd fzf && [ -t 0 ]; then
+		printf '%s\n' "${files[@]}" | fzf --height=60% --reverse --prompt='选择文章> ' --preview "sed -n '1,12p' {}"
+	else
+		return 1
+	fi
+}
+
 # ---------- edit ----------
 cmd_edit() {
 	local query="${1:-}"
@@ -230,28 +257,86 @@ cmd_edit() {
 	mapfile -t files < <(post_files)
 	[ "${#files[@]}" -gt 0 ] || die "还没有文章，先运行 blog new \"标题\""
 
-	local chosen=""
-	if [ -n "$query" ]; then
-		chosen="$(printf '%s\n' "${files[@]}" | grep -i -- "$query" | head -n 1)" || true
-		if [ -z "$chosen" ]; then
-			# 允许按文章标题查找，而不只是文件名
-			local f title
-			while IFS= read -r f; do
-				title="$(post_title "$f")"
-				if grep -qi -- "$query" <<<"$title"; then
-					chosen="$f"
-					break
-				fi
-			done < <(post_files)
-		fi
-		[ -n "$chosen" ] || die "没找到匹配 '$query' 的文章"
-	elif need_cmd fzf && [ -t 0 ]; then
-		chosen="$(printf '%s\n' "${files[@]}" | fzf --height=60% --reverse --prompt='选择文章> ' --preview "sed -n '1,12p' {}")"
-	else
-		die "非交互环境请指定关键字: blog edit 关键字"
-	fi
+	local chosen
+	chosen="$(resolve_post "$query")" || die "没找到文章${query:+：$query}（也可不带参数用 fzf 选择）"
 	[ -n "$chosen" ] || return 0
 	"$(pick_editor)" "$chosen"
+}
+
+# ---------- rm（删除文章）----------
+cmd_delete() {
+	local query="" force=0 push=1
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-f | --force) force=1; shift ;;
+		--no-push) push=0; shift ;;
+		-h | --help)
+			cat <<'EOF'
+用法: blog rm [关键字] [-f] [--no-push]
+
+  关键字            按文件名或文章标题匹配；不填则用 fzf 选择
+  -f, --force       跳过确认，直接删除并推送
+  --no-push         只删除本地文件，不提交推送
+
+示例:
+  blog rm white-crow
+  blog rm "关于我为什么要用Linux" -f
+EOF
+			return 0
+			;;
+		-*)
+			die "未知参数: $1（用 blog rm --help 查看用法）"
+			;;
+		*)
+			if [ -z "$query" ]; then query="$1"; else query="$query $1"; fi
+			shift
+			;;
+		esac
+	done
+
+	local file title dir answer
+	file="$(resolve_post "$query")" || die "没找到文章${query:+：$query}"
+	[ -n "$file" ] || return 0
+	title="$(post_title "$file")"
+	[ -n "$title" ] || title="$(basename "$file")"
+	dir="$(dirname "$file")"
+
+	if [ "$force" -eq 0 ]; then
+		printf '即将删除文章: %s\n' "$title"
+		printf '  文件: %s\n' "$file"
+		printf '确认删除? [y/N] '
+		read -r answer || answer=""
+		case "$answer" in
+		y | Y | yes | YES) ;;
+		*)
+			info "已取消"
+			return 0
+			;;
+		esac
+	fi
+
+	if [ "$(basename "$file")" = "index.md" ] && [ "$dir" != "src/content/posts" ]; then
+		if [ "$force" -eq 0 ]; then
+			printf '这篇文章带附件目录 %s，要一并删除吗? [y/N] ' "$dir"
+			read -r answer || answer=""
+			case "$answer" in
+			y | Y | yes | YES) rm -rf "$dir" ;;
+			*) rm -f "$file" ;;
+			esac
+		else
+			rm -rf "$dir"
+		fi
+	else
+		rm -f "$file"
+	fi
+	ok "已删除 $title"
+
+	if [ "$push" -eq 0 ]; then
+		info "只删除了本地文件。确认无误后运行 blog push 生效"
+		return 0
+	fi
+
+	cmd_push "post: 删除 ${title}"
 }
 
 # ---------- 自动 commit message ----------
@@ -566,6 +651,7 @@ ${B}写文章${NC}
                    新建文章并打开编辑器（中文标题自动转拼音文件名）
   blog list        列出全部文章
   blog edit [关键字]  编辑文章（不带参数时用 fzf 选择）
+  blog rm [关键字]    删除文章并推送（-f 跳过确认，--no-push 只删本地）
 
 ${B}发布${NC}
   blog push        提交 + 推送 + 等待线上部署完成（最常用）
@@ -598,6 +684,7 @@ case "$cmd" in
 new) cmd_new "$@" ;;
 list | ls) cmd_list "$@" ;;
 edit) cmd_edit "$@" ;;
+rm | delete) cmd_delete "$@" ;;
 push | publish) cmd_push "$@" ;;
 deploy) cmd_deploy "$@" ;;
 logs) cmd_logs "$@" ;;
